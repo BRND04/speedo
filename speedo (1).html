@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Speedo</title>
+<style>
+  :root { --ok:#0b3; --over:#c62828; --bg:#0b0b0f; --fg:#e9e9ef; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, 'Helvetica Neue', Arial, sans-serif;
+    display: grid; min-height: 100vh; place-items: center; padding: 16px;
+  }
+  .wrap { width: min(800px, 100%); display: grid; gap: 18px; }
+  header { display:flex; justify-content: space-between; align-items:center; opacity:.9 }
+  h1 { margin: 0; font-weight: 700; font-size: 20px; letter-spacing:.3px }
+  #status { font-size: 12px; opacity:.8 }
+
+  #speed {
+    font-size: clamp(64px, 18vw, 140px);
+    font-weight: 800; text-align: center; letter-spacing:-2px;
+  }
+  #units { font-size: clamp(16px, 5vw, 28px); opacity:.85; margin-left:8px }
+
+  .controls { display:flex; gap:12px; flex-wrap: wrap; justify-content:center }
+  button, .chip {
+    border: 0; border-radius: 999px; padding: 12px 18px; font-weight: 600; cursor: pointer;
+    background:#2b2b33; color:var(--fg);
+  }
+  .primary { background:#4b4bf5; color:white }
+  .outline { background:transparent; border:1px solid #3a3a44 }
+  .chip { background:#1e1e25 }
+
+  .overflash { animation: flash .35s linear infinite alternate; }
+  @keyframes flash { from { background: transparent } to { background: rgba(198,40,40,.35) } }
+</style>
+</head>
+<body>
+  <div class="wrap" id="app">
+    <header>
+      <h1>Speedo</h1>
+      <div id="status">Idle</div>
+    </header>
+
+    <div id="speed" aria-live="polite">0<span id="units"> mph</span></div>
+
+    <div class="controls" style="justify-content:center">
+      <button class="outline" id="minus">−</button>
+      <span class="chip">Limit: <span id="limitVal">30</span><span id="limitUnits"> mph</span></span>
+      <button class="outline" id="plus">+</button>
+      <button class="outline" id="toggleUnits">Use km/h</button>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="startBtn">Start GPS</button>
+      <button id="stopBtn" disabled>Stop</button>
+    </div>
+  </div>
+
+<script>
+// ======= UI state =======
+let limit = 30;
+let useMph = true;
+let watchId = null;
+let last = null; // last point {lat, lon, t}
+let vEst = 0;    // smoothed m/s
+const alpha = 0.25; // EMA weight
+let audioCtx = null; let beepTimer = null;
+
+const el = (id)=>document.getElementById(id);
+const statusEl = el('status');
+const speedEl = el('speed');
+const unitsEl = el('units');
+const limitValEl = el('limitVal');
+const limitUnitsEl = el('limitUnits');
+
+function setStatus(t){ statusEl.textContent = t; }
+function renderUnits(){ unitsEl.textContent = useMph? ' mph':' km/h'; limitUnitsEl.textContent = useMph? ' mph':' km/h'; el('toggleUnits').textContent = useMph? 'Use km/h':'Use mph'; }
+function renderLimit(){ limitValEl.textContent = limit; }
+function toUnits(ms){ return useMph ? ms*2.236936 : ms*3.6; }
+
+function startBeep(){
+  if (!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  if (beepTimer) return;
+  const beep = ()=>{
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type='sine'; o.frequency.value = 880; // A5
+    g.gain.setValueAtTime(0.0, audioCtx.currentTime);
+    g.gain.linearRampToValueAtTime(0.3, audioCtx.currentTime+0.01);
+    g.gain.linearRampToValueAtTime(0.0, audioCtx.currentTime+0.20);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime+0.21);
+  };
+  beep();
+  beepTimer = setInterval(beep, 1000);
+}
+function stopBeep(){ if (beepTimer){ clearInterval(beepTimer); beepTimer=null; } }
+
+function updateSpeed(ms){
+  // smoothing
+  vEst = (1-alpha)*vEst + alpha*ms;
+  const v = Math.max(0, vEst);
+  const val = Math.round(toUnits(v));
+  speedEl.firstChild.nodeValue = val + '';
+  renderUnits();
+
+  // over-limit flash + beep
+  const over = (useMph ? v*2.236936 : v*3.6) > (limit + 1);
+  document.body.classList.toggle('overflash', over);
+  if (over) startBeep(); else stopBeep();
+}
+
+function haversine(p1, p2){
+  const R=6371000; // m
+  const toRad = (x)=>x*Math.PI/180;
+  const dLat = toRad(p2.lat-p1.lat);
+  const dLon = toRad(p2.lon-p1.lon);
+  const a = Math.sin(dLat/2)**2 + Math.cos(toRad(p1.lat))*Math.cos(toRad(p2.lat))*Math.sin(dLon/2)**2;
+  return 2*R*Math.asin(Math.sqrt(a));
+}
+
+function onPos(pos){
+  const t = pos.timestamp/1000; // s
+  const lat = pos.coords.latitude;
+  const lon = pos.coords.longitude;
+  let v = pos.coords.speed; // m/s (may be null)
+  if (v==null || isNaN(v)){
+    if (last){
+      const dt = Math.max(0.2, t-last.t);
+      const d = haversine(last,{lat,lon});
+      v = d/dt; // m/s
+    } else {
+      v = 0;
+    }
+  }
+  last = {lat, lon, t};
+  updateSpeed(v);
+}
+
+function onErr(err){
+  stop();
+  if (err.code === 1) {
+    setStatus('Location blocked. See steps below.');
+    alert('Location is blocked.
+
+Fix: Chrome > ⋮ > Settings > Site settings > Location: ON.
+Android Settings > Apps > Chrome > Permissions > Location: Allow while using the app.
+Also, page must be served over HTTPS.');
+  } else {
+    setStatus('Error: '+err.message);
+    alert('Error: '+err.message);
+  }
+}
+
+function start(){
+  // Must be a user gesture to unlock AudioContext on mobile
+  if (!audioCtx) try{ audioCtx = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){}
+  if (!('geolocation' in navigator)) { alert('Geolocation not supported'); return; }
+  setStatus('Starting…');
+  // Permission hint
+  if (navigator.permissions && navigator.permissions.query) {
+    navigator.permissions.query({name:'geolocation'}).then(p => {
+      // p.state: 'granted'|'prompt'|'denied'
+      if (p.state==='denied') {
+        alert('Geolocation permission is blocked. Enable it in Chrome settings and reload.');
+      }
+    }).catch(()=>{});
+  }
+  watchId = navigator.geolocation.watchPosition(onPos, onErr, {
+    enableHighAccuracy: true, maximumAge: 0, timeout: 10000
+  });
+  el('startBtn').disabled = true; el('stopBtn').disabled = false;
+  setStatus('Running');
+}
+
+function stop(){
+  if (watchId!=null){ navigator.geolocation.clearWatch(watchId); watchId=null; }
+  stopBeep();
+  setStatus('Stopped');
+  el('startBtn').disabled = false; el('stopBtn').disabled = true;
+}
+
+// UI hooks
+el('minus').onclick = ()=>{ limit = Math.max(1, limit-1); renderLimit(); };
+el('plus').onclick  = ()=>{ limit = limit+1; renderLimit(); };
+el('toggleUnits').onclick = ()=>{ useMph=!useMph; renderUnits(); };
+el('startBtn').onclick = start;
+el('stopBtn').onclick  = stop;
+
+renderLimit(); renderUnits(); setStatus('Idle');
+</script>
+</body>
+</html>
